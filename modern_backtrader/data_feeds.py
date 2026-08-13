@@ -1,9 +1,7 @@
-import warnings
 import logging
-from typing import Literal
+from typing import Literal, Callable, List
 from datetime import datetime
 import pandas as pd
-from dateutil.rrule import weekday
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -14,6 +12,7 @@ class DataFeeds:
             step: int = 1,
             backtest_start: str | datetime = None,
             backtest_end: str | datetime = None,
+            use_iterator = True,
     ):
         self.data = data
         self.step = step
@@ -24,22 +23,41 @@ class DataFeeds:
         self.backtest_start = backtest_start
         self.backtest_end = backtest_end
 
-        self.cursor = data.index.get_loc(self.backtest_start)
+
         logging.debug(f"Cursor position: {self.cursor}")
 
-        self.start_idx = self.data.index.searchsorted(self.backtest_start)
-        self.end_idx = self.data.index.searchsorted(self.backtest_end)
+        offset = step if use_iterator else 0
+        self.start_idx = self.data.index.searchsorted(self.backtest_start) - offset
+        self.end_idx = self.data.index.searchsorted(self.backtest_end, side='right') - step
+
+        self.cursor = self.start_idx
+
+        self._observers: List[Callable] = []
+
+    def _notify(self):
+        for observer in self._observers:
+            observer.on_next(self)
 
     def next(self, step: int = None):
         pos = self.cursor
         if pos < self.end_idx:
             step = self.step if step is None else step
             self.cursor = pos + step
-            logging.info(f"Cursor moved to {self.cursor} (date: {self.data.index[self.cursor]})")
+            self._notify()
+            logging.debug(f"Cursor moved to {self.cursor} (date: {self.data.index[self.cursor]})")
             return True
         else:
-            logging.info(f"Cursor reached end of backtest period. Cursor stays at {self.cursor}")
+            self.reset_cursor()
+            logging.debug(f"Cursor reached end of backtest period. Cursor has been reset to {self.cursor}")
             return False
+
+    @property
+    def cur_date(self):
+        return self.data.index[self.cursor]
+
+    @property
+    def data_index(self):
+        return self.data.index
 
     @property
     def backtest_start(self):
@@ -71,16 +89,24 @@ class DataFeeds:
             self._backtest_end = end
             self.end_idx = self.data.index.searchsorted(end)
 
+    def register(self, observer: Callable):
+        self._observers.append(observer)
+
+    def unregister(self, observer: Callable):
+        if observer in self._observers:
+            self._observers.remove(observer)
+
     def reset_cursor(self):
         self.cursor = self.start_idx
+
+    def get(self, column):
+        return self.data.loc[self.backtest_start:self.backtest_end, column]
 
     def get_last(
             self,
             n,
             freq: Literal["day", "week", "month", "year"],
             include_current = False,
-            auto_next = False,
-            step = 1
     ):
         current_time = self.data.index[self.cursor]
         offset = 0 if include_current else 1
@@ -109,8 +135,5 @@ class DataFeeds:
             target_year_start = last_year_start - pd.DateOffset(years=n - 1)
             end_time = current_year_start - pd.Timedelta(days=1)
             _df = self.data.loc[target_year_start:end_time]
-
-        if auto_next:
-            self.next(step)
 
         return _df
