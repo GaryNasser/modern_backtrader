@@ -1,3 +1,4 @@
+from pathlib import Path
 from datetime import datetime
 import pandas as pd
 from modern_backtrader.data_feeds import DataFeeds
@@ -31,6 +32,10 @@ class StateManager:
             self._state = pd.DataFrame(index=dates)
         else:
             self._state = pd.DataFrame(index=index)
+
+    def reset(self):
+        if self._state is not None:
+            self._state = pd.DataFrame(index=self._state.index)
 
     @classmethod
     def from_df(cls, df: pd.DataFrame):
@@ -94,3 +99,23 @@ class StateManager:
 
     def get(self, column):
         return self._state.loc[self.backtest_start:self.backtest_end, column]
+
+    def load_from_csv(self, column: str | list, path):
+        path = Path(path)
+
+        if not path.exists():
+            raise FileNotFoundError(f"{path} not found")
+
+        df = pd.read_csv(path, index_col=0)
+        df.index = pd.to_datetime(df.index)
+
+        if isinstance(column, str):
+            columns = [column]
+        else:
+            columns = column
+
+        if self._state is None:
+            self._state = pd.DataFrame(index=df.index)
+
+        for col in columns:
+            self._state[col] = df[col]
