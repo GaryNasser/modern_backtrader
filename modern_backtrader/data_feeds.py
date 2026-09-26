@@ -99,8 +99,10 @@ class DataFeeds:
     def reset_cursor(self):
         self.cursor = self.start_idx
 
-    def get(self, column):
-        return self.data.loc[self.backtest_start:self.backtest_end, column]
+    def get(self, column, start_date=None, end_date=None):
+        start_date = self.backtest_start if start_date is None else start_date
+        end_date = self.backtest_end if end_date is None else end_date
+        return self.data.loc[start_date:end_date, column]
 
     def get_last(
             self,
@@ -108,7 +110,7 @@ class DataFeeds:
             freq: Literal["day", "week", "month", "year"],
             include_current = False,
     ):
-        current_time = self.data.index[self.cursor]
+        current_time = self.cur_date
         offset = 0 if include_current else 1
         _df = None
 

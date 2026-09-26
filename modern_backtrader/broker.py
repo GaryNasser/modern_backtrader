@@ -9,14 +9,79 @@ from modern_backtrader.data_feeds import DataFeeds
 
 
 class Portfolio:
-    def __init__(self, initial_cash=100000):
+    def __init__(self, initial_cash=100000, short_leverage=2.0):
         self.cash = initial_cash
+        self.short_leverage = short_leverage
         # holding: {symbol: {'quantity': int, 'avg_cost': float}}
         self.holdings = defaultdict(dict)
 
     @property
     def symbols(self):
         return list(self.holdings.keys())
+
+    def _transact(self, symbol, delta, adjusted_price, commission):
+        """
+        Execute an internal transaction for a given symbol, updating cash and holdings.
+
+        This method adjusts the portfolio's cash balance and the position for the
+        specified symbol based on the signed quantity delta and the adjusted execution
+        price. It is designed for internal use by trading logic and returns a summary
+        dictionary that can be used for logging. When the resulting position becomes
+        zero, the holding entry is removed from the portfolio.
+
+        :param symbol: The ticker symbol of the instrument being traded.
+        :type symbol: str
+        :param delta: The signed change in quantity. Positive values represent buys,
+            negative values represent sells.
+        :type delta: int
+        :param adjusted_price: The execution price per share after adjustments.
+        :type adjusted_price: float
+        :param commission: The commission rate applied to the transaction turnover.
+        :type commission: float
+        :return: A dictionary containing the execution price and the absolute traded
+            quantity, e.g. ``{'price': float, 'quantity': int}``.
+        :rtype: dict
+        """
+        old = self.holdings.get(symbol, {'quantity': 0, 'avg_cost': 0.0})
+        old_q = old['quantity']
+        old_cost = old['avg_cost']
+        abs_delta = abs(delta)
+        turnover = adjusted_price * abs_delta
+        fees = commission * turnover
+
+        if delta > 0:
+            self.cash -= turnover + fees
+        else:
+            self.cash += turnover - fees
+        new_q = old_q + delta
+
+        if old_q == 0:
+            if delta > 0:
+                new_cost = (turnover + fees) / abs_delta
+            else:
+                new_cost = (turnover - fees) / abs_delta
+        elif new_q == 0:
+            del self.holdings[symbol]
+            return {'price': adjusted_price, 'quantity': abs_delta}
+        elif old_q * new_q < 0:
+            if new_q > 0:
+                new_cost = adjusted_price * (1 + commission)
+            else:
+                new_cost = adjusted_price * (1 - commission)
+        elif abs(new_q) > abs(old_q):
+            if new_q > 0:
+                prev_total_cost = old_cost * old_q
+                new_cost = (prev_total_cost + turnover + fees) / new_q
+            else:
+                prev_total_value = old_cost * abs(old_q)
+                new_cost = (prev_total_value + (turnover - fees)) / abs(new_q)
+        else:
+            new_cost = old_cost
+
+        self.holdings[symbol]['avg_cost'] = new_cost
+        self.holdings[symbol]['quantity'] = new_q
+
+        return {'price': adjusted_price, 'quantity': abs_delta}
 
     def buy(self, symbols: str | list[str], prices: dict[str, float], weights: dict[str, float] = None,
             commission=0.0003, slippage=0.003):
@@ -58,65 +123,94 @@ class Portfolio:
                 )
                 continue
 
-            turnover = adjusted_price * target_quantity
-            fees = turnover * commission
-            total = turnover + fees
-
-            prev_quantity = self.holdings.get(symbol, {}).get('quantity', 0)
-            prev_avg_cost = self.holdings.get(symbol, {}).get('avg_cost', 0)
-
-            cur_quantity = prev_quantity + target_quantity
-            cur_avg_cost = (prev_avg_cost * prev_quantity + total) / cur_quantity
-
-            self.cash = self.cash - total
-            self.holdings[symbol]['avg_cost'] = cur_avg_cost
-            self.holdings[symbol]['quantity'] = cur_quantity
-
-            logs[symbol]['price'] = adjusted_price
-            logs[symbol]['quantity'] = target_quantity
+            logs[symbol] = self._transact(symbol, target_quantity, adjusted_price, commission)
 
         return logs
 
-    def sell(self, symbols: str | list[str], prices: dict[str, float], quantities: dict[str, int] = None,
+    def sell(self, symbols, prices, quantities=None,
              commission=0.0008, slippage=0.003):
         if isinstance(symbols, str):
             symbols = [symbols]
 
-        holding_symbols = [symbol for symbol in symbols if symbol in self.holdings]
-        missing_symbols = list(set(symbols) - set(holding_symbols))
+        logs = defaultdict(dict)
 
-        if missing_symbols:
-            logging.warning(
-                f"Warning: No existing positions found for the following symbols: {missing_symbols}."
+        def get_net_value():
+            return self.cash + sum(
+                p['quantity'] * prices[sym]
+                for sym, p in self.holdings.items()
             )
 
-        if not holding_symbols:
-            return None
+        def get_short_value():
+            return sum(
+                -p['quantity'] * prices[sym]
+                for sym, p in self.holdings.items()
+                if p['quantity'] < 0
+            )
 
-        target_quantities = {}
+        auto_short_symbols = []
         if quantities is None:
-            for symbol in holding_symbols:
-                target_quantities[symbol] = self.holdings[symbol]['quantity']
-        else:
-            for symbol in holding_symbols:
-                target_quantities[symbol] = min(quantities[symbol], self.holdings[symbol]['quantity'])
+            auto_short_symbols = [
+                s for s in symbols
+                if self.holdings.get(s, {}).get('quantity', 0) <= 0
+            ]
 
-        logs = defaultdict(dict)
-        for symbol in holding_symbols:
+        for symbol in symbols:
+            pos = self.holdings.get(symbol, {'quantity': 0, 'avg_cost': 0.0})
+            old_q = pos['quantity']
             adjusted_price = prices[symbol] * (1 - slippage)
-            gross_proceeds = adjusted_price * target_quantities[symbol]
-            fees = gross_proceeds * commission
 
-            self.cash = self.cash + gross_proceeds - fees
-            self.holdings[symbol]['quantity'] = self.holdings[symbol]['quantity'] - target_quantities[symbol]
+            if quantities is not None:
+                qty = quantities.get(symbol, 0)
+                if qty == 0:
+                    continue
+            else:
+                if old_q > 0:
+                    qty = old_q
+                else:
+                    if not auto_short_symbols:
+                        continue
+                    remaining = get_net_value() * self.short_leverage - get_short_value()
+                    if remaining <= 0:
+                        continue
+                    quota = remaining / len(auto_short_symbols)
+                    qty = int(quota / adjusted_price / 100) * 100
+                    if qty <= 0:
+                        continue
 
-            if self.holdings[symbol]['quantity'] == 0:
-                del self.holdings[symbol]
+            new_q = old_q - qty
+            if new_q < 0:
+                before_short = get_short_value()
+                if old_q < 0:
+                    before_short += old_q * prices[symbol]
+                after_short = before_short + (-new_q) * adjusted_price
 
-            logs[symbol]['price'] = adjusted_price
-            logs[symbol]['quantity'] = target_quantities[symbol]
+                max_short = get_net_value() * self.short_leverage
+                if after_short > max_short:
+                    continue
+
+            logs[symbol] = self._transact(symbol, -qty, adjusted_price, commission)
 
         return logs
+
+    def close(self, prices, commission=0.0003, slippage=0.003):
+        logs = defaultdict(dict)
+        for symbol, pos in list(self.holdings.items()):
+            qty = pos['quantity']
+            if qty == 0:
+                continue
+
+            if qty > 0:
+                delta = -qty
+                adjusted_price = prices[symbol] * (1 - slippage)
+            else:
+                delta = -qty
+                adjusted_price = prices[symbol] * (1 + slippage)
+
+            result = self._transact(symbol, delta, adjusted_price, commission)
+            if result:
+                logs[symbol] = result
+
+        return logs if logs else None
 
     def __repr__(self):
         if len(self.holdings) == 0:
@@ -226,18 +320,24 @@ class Broker:
         date = self.cur_date if date is None else date
         return df[(df['ts_code'] == symbol) & (df.index == date)][at].iloc[0]
 
+    def _get_prices(self, symbols, at):
+        prices = {}
+
+        for symbol in symbols:
+            prices[symbol] = self._get_price(symbol, at)
+
+        return prices
+
     def buy(
             self,
             symbols: str | list[str],
-            at: Literal['open', 'pre_close'] = 'open',
+            at: Literal['open', 'close'] = 'open',
             weights: dict[str, float] = None
     ):
         if isinstance(symbols, str):
             symbols = [symbols]
 
-        prices = {}
-        for symbol in symbols:
-            prices[symbol] = self._get_price(symbol, at)
+        prices = self._get_prices(symbols, at)
 
         logs = self.portfolio.buy(symbols, prices, weights)
         if logs:
@@ -247,25 +347,36 @@ class Broker:
     def sell(
             self,
             symbols: str | list[str],
-            at: Literal['open', 'pre_close'] = 'open',
+            at: Literal['open', 'close'] = 'open',
             quantities: dict[str, int] = None
     ):
         if isinstance(symbols, str):
             symbols = [symbols]
+        all_symbols = list(set(symbols + self.portfolio.symbols))
 
-        prices = {}
-        for symbol in symbols:
-            prices[symbol] = self._get_price(symbol, at)
+        prices = self._get_prices(all_symbols, at)
 
         logs = self.portfolio.sell(symbols, prices, quantities)
         if logs is not None:
             self._record_trade(at, 'sell', logs)
             self._record_portfolio()
 
+    def close(self, at: Literal['open', 'close'] = 'open'):
+        if not self.portfolio.holdings:
+            return
+
+        symbols = list(self.portfolio.holdings.keys())
+        prices = self._get_prices(symbols, at)
+
+        logs = self.portfolio.close(prices)
+        if logs:
+            self._record_trade(at, 'close', logs)
+            self._record_portfolio()
+
     def _record_trade(
             self,
-            at: Literal['open', 'pre_close'],
-            side: Literal['buy', 'sell'],
+            at: Literal['open', 'close'],
+            side: Literal['buy', 'sell', 'close'],
             logs: dict
     ):
         symbols = logs.keys()

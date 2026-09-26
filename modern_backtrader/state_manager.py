@@ -95,10 +95,19 @@ class StateManager:
         return self._state.loc[self.cur_date, column]
 
     def get_last_n_day(self, n, column, include_current=False):
-        pass
+        offset = 0 if include_current else 1
+        start_idx = max(0, self.cursor - n + 1 - offset)
+        end_idx = self.cursor - offset
 
-    def get(self, column):
-        return self._state.loc[self.backtest_start:self.backtest_end, column]
+        start_date = max(self._state.index[start_idx], self.backtest_start)
+        end_date = self._state.index[end_idx]
+
+        return self._state.loc[start_date:end_date, column]
+
+    def get(self, column, start_date=None, end_date=None):
+        start_date = self.backtest_start if start_date is None else start_date
+        end_date = self.backtest_end if end_date is None else end_date
+        return self._state.loc[start_date:end_date, column]
 
     def load_from_csv(self, column: str | list, path):
         path = Path(path)
