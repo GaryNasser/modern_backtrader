@@ -23,6 +23,7 @@ dependencies = [
     "pandas>=1.5",
     "numpy>=1.21",
     "matplotlib>=3.5",
+    "exchange-calendars>=4.0",
 ]
 
 [project.optional-dependencies]
