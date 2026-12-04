@@ -226,6 +226,7 @@ class Broker:
             backtest_end: str | datetime = None,
             step = 1,
             initial_cash = 100000,
+            short_leverage=1,
             use_iterator = True
     ):
         self.data = data
@@ -243,7 +244,7 @@ class Broker:
 
         self.cursor = self.start_idx
 
-        self.portfolio = Portfolio(initial_cash)
+        self.portfolio = Portfolio(initial_cash, short_leverage)
         self.performance = None
         self.trade_log = None
         self.portfolio_log = None
