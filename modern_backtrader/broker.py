@@ -276,11 +276,11 @@ class Broker:
             self._backtest_end = end
 
     @classmethod
-    def from_datafeeds(cls, feeds: DataFeeds, step=1, initial_cash=100000):
+    def from_datafeeds(cls, feeds: DataFeeds, step=1, initial_cash=100000, short_leverage=1):
         data = feeds.data
         start = feeds.backtest_start
         end = feeds.backtest_end
-        broker = cls(data, start, end, step=step, initial_cash=initial_cash)
+        broker = cls(data, start, end, step=step, initial_cash=initial_cash, short_leverage=short_leverage)
         feeds.register(broker)
         return broker
 
