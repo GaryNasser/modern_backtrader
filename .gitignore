@@ -1,6 +1,11 @@
 .env
 dist
+build/
 .idea
 .venv
+.uv-cache
+.pytest_cache
+.cache
+*.egg-info
 __pycache__/
 *.pyc
