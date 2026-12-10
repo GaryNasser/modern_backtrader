@@ -105,3 +105,43 @@ class TestPortfolio:
 
         assert 'AAPL' not in p.holdings
         assert p.cash == pytest.approx(100000, abs=10)
+
+    def test_weights_over_one_raise(self):
+        p = Portfolio(initial_cash=100000)
+        with pytest.raises(ValueError):
+            p.buy(['AAPL'], {'AAPL': 10.0}, weights={'AAPL': 1.5})
+
+    def test_weights_keys_must_match(self):
+        p = Portfolio(initial_cash=100000)
+        with pytest.raises(ValueError):
+            p.buy(['AAPL', 'MSFT'], {'AAPL': 10.0, 'MSFT': 20.0}, weights={'AAPL': 0.5})
+
+    def test_lot_size(self):
+        p = Portfolio(initial_cash=100000, lot_size=10)
+        p.buy(['AAPL'], {'AAPL': 10.0})
+        assert p.holdings['AAPL']['quantity'] % 10 == 0
+
+    def test_nav(self):
+        p = Portfolio(initial_cash=100000)
+        assert p.nav({'AAPL': 10.0}) == 100000
+        p.buy(['AAPL'], {'AAPL': 10.0})
+        quantity = p.holdings['AAPL']['quantity']
+        assert p.nav({'AAPL': 10.0}) == pytest.approx(p.cash + quantity * 10.0)
+
+    def test_rebalance(self):
+        p = Portfolio(initial_cash=100000)
+        prices = {'AAPL': 10.0, 'MSFT': 20.0}
+        p.buy(['AAPL'], prices, weights={'AAPL': 1.0})
+
+        logs = p.rebalance({'AAPL': 0.5, 'MSFT': 0.5}, prices)
+        assert set(logs) == {'AAPL', 'MSFT'}
+        nav = p.nav(prices)
+        weights = {
+            symbol: p.holdings[symbol]['quantity'] * prices[symbol] / nav
+            for symbol in ('AAPL', 'MSFT')
+        }
+        assert weights['AAPL'] == pytest.approx(0.5, abs=0.05)
+        assert weights['MSFT'] == pytest.approx(0.5, abs=0.05)
+
+        p.rebalance({'AAPL': 0.0, 'MSFT': 0.0}, prices)
+        assert p.holdings == {}

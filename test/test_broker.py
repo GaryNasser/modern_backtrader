@@ -1,82 +1,147 @@
-from modern_backtrader.broker import Broker
-from test.conftest import BACKTEST_START, BACKTEST_END
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from modern_backtrader import Broker, DataFeeds
+from test.conftest import advance_to
 
 
 class TestBroker:
-    def test_initial_state(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        assert broker.portfolio.cash == 100000
+    def test_constructor_requires_feeds(self, daily_frames):
+        with pytest.raises(TypeError):
+            Broker(daily_frames)
+
+    def test_buy_multiple_symbols(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        fills = broker.buy(["AAA", "BBB"], weights={"AAA": 0.5, "BBB": 0.5})
+
+        assert set(fills) == {"AAA", "BBB"}
+        assert set(broker.portfolio.holdings) == {"AAA", "BBB"}
+        assert broker.portfolio.cash < broker.initial_cash
+        assert list(broker.trade_log.columns) == ["date", "symbol", "at", "side", "price", "quantity"]
+        assert set(broker.trade_log["side"]) == {"buy"}
+        assert len(broker.trade_log) == 2
+
+    def test_sell_and_close(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        broker.buy(["AAA", "BBB"], weights={"AAA": 0.5, "BBB": 0.5})
+        broker.sell(["AAA", "BBB"])
         assert broker.portfolio.holdings == {}
-        assert broker.trade_log.empty
-        assert len(broker.portfolio_log) == 1
 
-    def test_next_moves_cursor(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END, step=1)
-        start_idx = broker.start_idx
-        assert broker.cursor == start_idx
-        assert broker.next() is True
-        assert broker.cursor == start_idx + 1
-
-    def test_buy_creates_long_position(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.next()
-        broker.buy([symbol], at='open')
-        assert symbol in broker.portfolio.holdings
-        assert broker.portfolio.holdings[symbol]['quantity'] > 0
-        assert broker.portfolio.cash < 100000
-
-    def test_sell_clears_long_position(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.next()
-        broker.buy([symbol], at='open')
-        broker.next()
-        broker.sell([symbol], at='open')
-        assert symbol not in broker.portfolio.holdings
-        assert broker.portfolio.cash > 0
-
-    def test_sell_short_creates_negative_position(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.next()
-        broker.sell([symbol], at='open', quantities={symbol: 100})
-        assert broker.portfolio.holdings[symbol]['quantity'] == -100
-        assert broker.portfolio.cash > 100000
-
-    def test_close_clears_long_position(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.next()
-        broker.buy([symbol], at='open')
-        broker.next()
-        broker.close(at='open')
+        broker.buy(["AAA"], weights={"AAA": 1.0})
+        assert "AAA" in broker.portfolio.holdings
+        broker.close()
         assert broker.portfolio.holdings == {}
-        assert len(broker.trade_log) > 0
+        assert set(broker.trade_log["side"]) == {"buy", "sell", "close"}
 
-    def test_close_clears_short_position(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.next()
-        broker.sell([symbol], at='open', quantities={symbol: 100})
-        broker.next()
-        broker.close(at='open')
+    def test_rebalance_targets(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds, initial_cash=100_000)
+        broker.rebalance({"AAA": 0.6, "BBB": 0.4})
+
+        prices = {
+            symbol: daily_feeds.price(symbol, "close", missing="session")
+            for symbol in ("AAA", "BBB")
+        }
+        nav = broker.portfolio.nav(prices)
+        weights = {
+            symbol: broker.portfolio.holdings[symbol]["quantity"] * prices[symbol] / nav
+            for symbol in ("AAA", "BBB")
+        }
+        assert weights["AAA"] == pytest.approx(0.6, abs=0.05)
+        assert weights["BBB"] == pytest.approx(0.4, abs=0.05)
+        assert broker.trade_log["side"].tolist() == ["buy", "buy"]
+
+        broker.rebalance({"AAA": 0.5})
+        assert "BBB" in broker.portfolio.holdings
+        broker.rebalance({"AAA": 0.0, "BBB": 0.0})
         assert broker.portfolio.holdings == {}
-        assert len(broker.trade_log) > 0
 
-    def test_reset_log_clears_trade_log(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        broker.next()
-        symbol = sample_data['ts_code'].unique()[0]
-        broker.buy([symbol], at='open')
-        assert not broker.trade_log.empty
-        broker.reset_log()
-        assert broker.trade_log.empty
-        assert len(broker.portfolio_log) == 1
+    def test_rebalance_validates_weights(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        with pytest.raises(ValueError):
+            broker.rebalance({"AAA": 1.5})
+        with pytest.raises(ValueError):
+            broker.rebalance({"AAA": 0.7, "BBB": 0.7})
 
-    def test_performance_after_iteration(self, sample_data):
-        broker = Broker(sample_data, BACKTEST_START, BACKTEST_END)
-        while broker.next():
+    def test_buy_weight_validation(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        with pytest.raises(ValueError):
+            broker.buy(["AAA"], weights={"AAA": 1.5})
+        with pytest.raises(ValueError):
+            broker.buy(["AAA", "BBB"], weights={"AAA": 0.5})
+
+    def test_suspension_is_skipped(self, daily_frames, daily_dates):
+        frames = {key: value.copy() for key, value in daily_frames.items()}
+        frames["BBB"] = frames["BBB"].drop(daily_dates[12])
+        feeds = DataFeeds(frames, backtest_start=daily_dates[10], backtest_end=daily_dates[30])
+        advance_to(feeds, daily_dates[12])
+        broker = Broker(feeds)
+        fills = broker.buy(["AAA", "BBB"], weights={"AAA": 0.5, "BBB": 0.5})
+
+        assert "AAA" in fills
+        assert "BBB" not in fills
+        assert "BBB" not in broker.portfolio.holdings
+
+    def test_performance(self, daily_feeds, daily_dates):
+        broker = Broker(daily_feeds)
+        target = daily_dates[40]
+        while daily_feeds.next():
+            if daily_feeds.now == target:
+                broker.buy(["AAA", "BBB"], weights={"AAA": 0.5, "BBB": 0.5})
+
+        performance = broker.analyse_performance()
+        pd.testing.assert_index_equal(performance.index, daily_feeds.trading_dates)
+        assert performance["nav"].iloc[0] == pytest.approx(broker.initial_cash)
+        assert np.isfinite(performance["nav"]).all()
+        assert len(performance) == len(daily_feeds.trading_dates)
+        assert hasattr(performance["position"].iloc[-1], "cash")
+
+    def test_performance_without_trades(self, daily_feeds):
+        while daily_feeds.next():
             pass
-        assert broker.performance is not None
-        assert 'nav' in broker.performance.columns
+        broker = Broker(daily_feeds)
+        performance = broker.analyse_performance()
+        assert (performance["nav"] == broker.initial_cash).all()
+
+    def test_reset(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        broker.buy(["AAA"], weights={"AAA": 1.0})
+        broker.reset()
+        assert broker.portfolio.holdings == {}
+        assert broker.portfolio.cash == broker.initial_cash
+        assert broker.trade_log.empty
+        assert broker.portfolio_log.empty
+        assert broker.performance is None
+
+    def test_valuation_uses_current_bar(self, minute_feeds):
+        advance_to(minute_feeds, "2024-01-02 10:00:00")
+        broker = Broker(minute_feeds)
+        broker.buy(["AAA"], weights={"AAA": 1.0})
+        prices = broker._valuation_prices(["AAA"], "open")
+        assert prices["AAA"] == pytest.approx(minute_feeds.price("AAA", "open"))
+        session_close = minute_feeds.price(
+            "AAA", "close", date="2024-01-02 10:00:00", missing="session"
+        )
+        assert session_close == pytest.approx(
+            minute_feeds.history("close")["AAA"].loc["2024-01-02 15:00:00"]
+        )
+
+    def test_minute_broker(self, minute_feeds):
+        advance_to(minute_feeds, "2024-01-02 09:36:00")
+        broker = Broker(minute_feeds)
+        fills = broker.buy(["AAA"], weights={"AAA": 1.0})
+        assert "AAA" in fills
+        assert broker.trade_log["date"].iloc[0] == pd.Timestamp("2024-01-02 09:36:00")
+        while minute_feeds.next():
+            pass
+        performance = broker.analyse_performance()
+        assert len(performance) == 3
+        assert performance.index[0] == pd.Timestamp("2024-01-02")

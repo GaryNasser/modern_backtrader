@@ -28,6 +28,10 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-cov"]
+tushare = ["tushare>=1.2.89"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
 
 [project.urls]
 Homepage = "https://github.com/GaryNasser/modern_backtrader"
