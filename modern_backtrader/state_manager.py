@@ -1,130 +1,152 @@
+"""Per-symbol / per-timeframe strategy state.
+
+State frames share the feed clock.  Values are written at ``feeds.now`` and
+reads forward-fill the latest write, which makes sparse (for example daily)
+updates usable inside a minute loop.
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
-from datetime import datetime
+from typing import Any
+
+import numpy as np
 import pandas as pd
+
 from modern_backtrader.data_feeds import DataFeeds
 
 
-class StateManager:
+class StateView:
     def __init__(
-            self,
-            data_start: str | datetime,
-            data_end: str | datetime,
-            backtest_start: str | datetime,
-            backtest_end:str | datetime,
-            cursor_pos: int = 0,
-    ):
-        start = pd.to_datetime(data_start)
-        end = pd.to_datetime(data_end)
-
-        self.data_start = start
-        self.data_end = end
-
-        self._state = None
-        self.generate_state()
-
-        self.cursor = cursor_pos
-        self.backtest_start = backtest_start
-        self.backtest_end = backtest_end
-
-    def generate_state(self, index=None):
-        if index is None:
-            dates = pd.date_range(self.data_start, self.data_end)
-            self._state = pd.DataFrame(index=dates)
-        else:
-            self._state = pd.DataFrame(index=index)
-
-    def reset(self):
-        if self._state is not None:
-            self._state = pd.DataFrame(index=self._state.index)
-
-    @classmethod
-    def from_df(cls, df: pd.DataFrame):
-        data_start = df.index.min()
-        data_end = df.index.max()
-        manager = cls(data_start, data_end)
-        manager.generate_state(df.index)
-        return manager
-
-    @classmethod
-    def from_datafeeds(cls, datafeeds):
-        data_start = datafeeds.data_start
-        data_end = datafeeds.data_end
-        cursor = datafeeds.cursor
-        start = datafeeds.backtest_start
-        end = datafeeds.backtest_end
-        manager = cls(data_start, data_end, start, end, cursor)
-        manager.generate_state(datafeeds.data_index)
-        datafeeds.register(manager)
-        return manager
+        self,
+        manager: "StateManager",
+        key: tuple[str | None, str | None],
+        symbol: str | None,
+        timeframe: str | None,
+    ) -> None:
+        self.manager = manager
+        self.key = key
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self._frame = pd.DataFrame(index=manager.feeds.clock)
 
     @property
-    def backtest_start(self):
-        return self._backtest_start
+    def now(self) -> pd.Timestamp:
+        return self.manager.feeds.now
 
-    @backtest_start.setter
-    def backtest_start(self, start):
-        start = self.data_start if start is None else pd.to_datetime(start)
-        if start < self.data_start:
-            self._backtest_start = self.data_start
-        else:
-            self._backtest_start = start
+    def __setitem__(self, column: str, value: Any) -> None:
+        self._frame.loc[self.now, column] = value
 
-    @property
-    def backtest_end(self):
-        return self._backtest_end
+    def __getitem__(self, column: str) -> Any:
+        if column not in self._frame.columns:
+            raise KeyError(column)
+        series = self._frame[column].loc[: self.now].dropna()
+        return series.iloc[-1] if len(series) else np.nan
 
-    @backtest_end.setter
-    def backtest_end(self, end):
-        end = self.data_end if end is None else pd.to_datetime(end)
-        if end > self.data_end:
-            self._backtest_end = self.data_end
-        else:
-            self._backtest_end = end
+    def last(
+        self,
+        n: int,
+        column: str,
+        include_current: bool = False,
+    ) -> pd.Series:
+        if not isinstance(n, (int, np.integer)) or n < 0:
+            raise ValueError("n must be a non-negative integer")
+        if column not in self._frame.columns:
+            raise KeyError(column)
+        series = self._frame[column].loc[: self.now]
+        if not include_current:
+            series = series.iloc[:-1]
+        series = series.ffill()
+        if n == 0:
+            return series.iloc[:0]
+        return series.iloc[-int(n) :]
 
-    def on_next(self, feeds: DataFeeds):
-        self.cursor = feeds.cursor
+    def history(
+        self,
+        column: str,
+        start: Any = None,
+        end: Any = None,
+    ) -> pd.Series:
+        if column not in self._frame.columns:
+            raise KeyError(column)
+        feeds = self.manager.feeds
+        start_ts = feeds._coerce_ts(start, feeds.backtest_start)
+        end_ts = feeds._coerce_ts(end, feeds.backtest_end)
+        return self._frame[column].loc[start_ts:end_ts]
 
-    @property
-    def cur_date(self):
-        return self._state.index[self.cursor]
+    def reset(self) -> None:
+        self._frame = pd.DataFrame(index=self.manager.feeds.clock)
 
-    def __setitem__(self, column, value):
-        self._state.loc[self.cur_date, column] = value
-
-    def __getitem__(self, column):
-        return self._state.loc[self.cur_date, column]
-
-    def get_last_n_day(self, n, column, include_current=False):
-        offset = 0 if include_current else 1
-        start_idx = max(0, self.cursor - n + 1 - offset)
-        end_idx = self.cursor - offset
-
-        start_date = max(self._state.index[start_idx], self.backtest_start)
-        end_date = self._state.index[end_idx]
-
-        return self._state.loc[start_date:end_date, column]
-
-    def get(self, column, start_date=None, end_date=None):
-        start_date = self.backtest_start if start_date is None else start_date
-        end_date = self.backtest_end if end_date is None else end_date
-        return self._state.loc[start_date:end_date, column]
-
-    def load_from_csv(self, column: str | list, path):
+    def load_from_csv(self, column: str | list[str], path: str | Path) -> None:
         path = Path(path)
-
         if not path.exists():
             raise FileNotFoundError(f"{path} not found")
+        columns = [column] if isinstance(column, str) else list(column)
+        frame = pd.read_csv(path, index_col=0)
+        frame.index = pd.to_datetime(frame.index)
+        for name in columns:
+            self._frame[name] = frame[name]
 
-        df = pd.read_csv(path, index_col=0)
-        df.index = pd.to_datetime(df.index)
+    def __repr__(self) -> str:  # pragma: no cover - cosmetic
+        return f"StateView(symbol={self.symbol!r}, timeframe={self.timeframe!r})"
 
-        if isinstance(column, str):
-            columns = [column]
-        else:
-            columns = column
 
-        if self._state is None:
-            self._state = pd.DataFrame(index=df.index)
+class StateManager:
+    """Scoped state storage keyed by ``(symbol, timeframe)``."""
 
-        for col in columns:
-            self._state[col] = df[col]
+    def __init__(self, feeds: DataFeeds) -> None:
+        if not isinstance(feeds, DataFeeds):
+            raise TypeError("StateManager requires a DataFeeds instance")
+        self.feeds = feeds
+        self._views: dict[tuple[str | None, str | None], StateView] = {}
+        self._global = self.view()
+
+    def view(
+        self,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+    ) -> StateView:
+        if symbol is not None:
+            name = str(symbol)
+            feed = self.feeds.feed(name, timeframe)
+            key = (name, feed.timeframe.name)
+            return self._get_view(key, name, feed.timeframe.name)
+
+        if timeframe is not None:
+            tf = self.feeds._resolve_timeframe(timeframe)
+            key = (None, tf.name)
+            return self._get_view(key, None, tf.name)
+        return self._get_view((None, None), None, None)
+
+    def _get_view(
+        self,
+        key: tuple[str | None, str | None],
+        symbol: str | None,
+        timeframe: str | None,
+    ) -> StateView:
+        if key not in self._views:
+            self._views[key] = StateView(self, key, symbol, timeframe)
+        return self._views[key]
+
+    # -- global namespace convenience ------------------------------------
+    def __setitem__(self, column: str, value: Any) -> None:
+        self._global[column] = value
+
+    def __getitem__(self, column: str) -> Any:
+        return self._global[column]
+
+    def last(self, n: int, column: str, include_current: bool = False) -> pd.Series:
+        return self._global.last(n, column, include_current=include_current)
+
+    def history(self, column: str, start: Any = None, end: Any = None) -> pd.Series:
+        return self._global.history(column, start=start, end=end)
+
+    def reset(self) -> None:
+        for view in self._views.values():
+            view.reset()
+
+    def load_from_csv(self, column: str | list[str], path: str | Path) -> None:
+        self._global.load_from_csv(column, path)
+
+    def __repr__(self) -> str:  # pragma: no cover - cosmetic
+        return f"StateManager(views={list(self._views)})"

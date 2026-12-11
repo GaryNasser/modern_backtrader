@@ -1,67 +1,83 @@
+"""Single-symbol 5/20 SMA crossover.
+
+Requires a Tushare token for the daily data download.  The backtest itself only
+needs the resulting DataFrame.
+"""
+
 import os
-from dotenv import load_dotenv
-import tushare as ts
-import pandas as pd
-from modern_backtrader.data_feeds import DataFeeds
-from modern_backtrader.state_manager import StateManager
-from modern_backtrader.broker import Broker
+
 import matplotlib.pyplot as plt
+import pandas as pd
 
-load_dotenv()
-pro = ts.pro_api(os.getenv('TUSHARE_PRO_API'))
-df = pro.fund_daily(
-    ts_code='510300.SH',
-    start_date='20150101',
-    end_date='20260101',
-    fields=[
-        'ts_code',
-        'trade_date',
-        'pre_close',
-        'open',
-        'high',
-        'low',
-        'close',
-        'change',
-        'pct_chg',
-        'vol',
-        'amount'
-    ]
-)
+from modern_backtrader import Broker, DataFeeds, StateManager
 
-df['trade_date'] = pd.to_datetime(df['trade_date'])
-df = df.set_index('trade_date', drop=True)
-df = df.sort_index()
 
-feeds = DataFeeds(df, backtest_start='2020-01-01', backtest_end='2025-01-01')
-state = StateManager.from_datafeeds(feeds)
-broker = Broker.from_datafeeds(feeds)
+def load_data(ts_code: str) -> pd.DataFrame:
+    token = os.getenv("TUSHARE_TOKEN") or os.getenv("TUSHARE_PRO_API")
+    if not token:
+        raise SystemExit("Set TUSHARE_TOKEN (or TUSHARE_PRO_API) to run this example")
 
-while feeds.next():
-    closes_5d = feeds.get_last(5, 'day', include_current=True)
-    closes_20d = feeds.get_last(20, 'day', include_current=True)
-    state['sma_5'] = closes_5d['close'].mean()
-    state['sma_20'] = closes_20d['close'].mean()
+    import tushare as ts
 
-closes = feeds.get('close')
-sma_5 = state.get('sma_5')
-sma_20 = state.get('sma_20')
-plt.figure(figsize=(12, 6))
-plt.plot(closes)
-plt.plot(sma_5)
-plt.plot(sma_20)
-plt.show()
+    pro = ts.pro_api(token)
+    frame = pro.fund_daily(
+        ts_code=ts_code,
+        start_date="20150101",
+        end_date="20260101",
+        fields=[
+            "ts_code",
+            "trade_date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "vol",
+            "amount",
+        ],
+    )
+    frame["trade_date"] = pd.to_datetime(frame["trade_date"])
+    return frame.set_index("trade_date").sort_index()
 
-while feeds.next():
-    closes_5d = feeds.get_last(5, 'day')['close'].mean()
-    closes_20d = feeds.get_last(20, 'day')['close'].mean()
 
-    if closes_5d < closes_20d:
-        broker.buy('510300.SH', at='open')
-    elif closes_5d > closes_20d:
-        broker.sell('510300.SH', at='open')
+def main() -> None:
+    symbol = "510300.SH"
+    prices = load_data(symbol)
 
-broker.analyse_performance()
-nav = broker.performance[['nav']]
-plt.figure(figsize=(12, 6))
-plt.plot(nav)
-plt.show()
+    feeds = DataFeeds(
+        prices,
+        symbol=symbol,
+        backtest_start="2020-01-01",
+        backtest_end="2025-01-01",
+    )
+    state = StateManager(feeds)
+    broker = Broker(feeds)
+
+    while feeds.next():
+        closes = feeds[symbol].bars(20)["close"]
+        fast = closes.tail(5).mean()
+        slow = closes.mean()
+        state["sma_5"] = fast
+        state["sma_20"] = slow
+
+        if fast > slow:
+            broker.buy(symbol, at="open")
+        elif fast < slow:
+            broker.sell(symbol, at="open")
+
+    broker.analyse_performance()
+
+    close = feeds.history("close")[symbol]
+    plt.figure(figsize=(12, 6))
+    plt.plot(close, label="close")
+    plt.plot(state.history("sma_5"), label="SMA 5")
+    plt.plot(state.history("sma_20"), label="SMA 20")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+    print(broker.performance[["nav"]].tail())
+    print(broker.trade_log.tail())
+
+
+if __name__ == "__main__":
+    main()
