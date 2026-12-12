@@ -14,6 +14,7 @@
   - `CachedSource` with atomic pickle caching;
   - `DataFeeds.from_source()`.
 - `Broker(feeds)` reads prices from the feed; multi-symbol buy/sell/close and `rebalance()` with target NAV weights.
+- `Broker` takes `commission`, `sell_commission` and `slippage`; `buy`, `sell`, `close` and `rebalance` accept per-order overrides.
 - `Portfolio.nav()`, `Portfolio.rebalance()` and configurable `lot_size`.
 - Scoped `StateManager` views: `state.view(symbol, timeframe)`, forward-filled reads, `last()` and `history()`.
 - Optional `[tushare]` extra.
@@ -25,6 +26,7 @@
 - `next()` no longer resets automatically at the end of the backtest; call `feeds.reset()` explicitly.
 - `trade_log` column `amount` was renamed to `quantity`.
 - Performance is indexed by the feed's trading dates instead of an exchange calendar.
+- `close` and `rebalance` charge `sell_commission` on sell legs instead of the buy commission.
 - `Portfolio.buy(weights=...)` no longer silently normalises weights above 1; it raises `ValueError`.
 - `buy/sell/close/rebalance` return a dictionary of fills.
 

@@ -21,6 +21,13 @@ from modern_backtrader.data_feeds import DataFeeds, NoBarError
 log = logging.getLogger(__name__)
 
 
+def _validate_rate(value: float, name: str) -> float:
+    value = float(value)
+    if not 0 <= value < 1:
+        raise ValueError(f"{name} must be in [0, 1), got {value!r}")
+    return value
+
+
 class Portfolio:
     def __init__(
         self,
@@ -221,6 +228,8 @@ class Portfolio:
         prices: Mapping[str, float],
         commission: float = 0.0003,
         slippage: float = 0.003,
+        *,
+        sell_commission: float = 0.0008,
     ) -> dict[str, dict]:
         logs: dict[str, dict] = {}
         for symbol, position in list(self.holdings.items()):
@@ -229,8 +238,13 @@ class Portfolio:
             qty = position["quantity"]
             if qty == 0:
                 continue
-            adjusted_price = prices[symbol] * (1 - slippage if qty > 0 else 1 + slippage)
-            result = self._transact(symbol, -qty, adjusted_price, commission)
+            if qty > 0:
+                adjusted_price = prices[symbol] * (1 - slippage)
+                fee = sell_commission
+            else:
+                adjusted_price = prices[symbol] * (1 + slippage)
+                fee = commission
+            result = self._transact(symbol, -qty, adjusted_price, fee)
             if result:
                 logs[symbol] = result
         return logs
@@ -254,6 +268,7 @@ class Portfolio:
         prices: Mapping[str, float],
         *,
         commission: float = 0.0003,
+        sell_commission: float = 0.0008,
         slippage: float = 0.003,
         band: float = 0.0,
     ) -> dict[str, dict]:
@@ -294,7 +309,7 @@ class Portfolio:
             if delta >= 0:
                 continue
             adjusted_price = prices[symbol] * (1 - slippage)
-            result = self._transact(symbol, delta, adjusted_price, commission)
+            result = self._transact(symbol, delta, adjusted_price, sell_commission)
             result["side"] = "sell"
             logs[symbol] = result
 
@@ -331,6 +346,9 @@ class Broker:
         initial_cash: float = 100_000,
         short_leverage: float = 1.0,
         lot_size: int = 100,
+        commission: float = 0.0003,
+        sell_commission: float = 0.0008,
+        slippage: float = 0.003,
     ) -> None:
         if not isinstance(feeds, DataFeeds):
             raise TypeError("Broker requires a DataFeeds instance")
@@ -338,6 +356,9 @@ class Broker:
         self.initial_cash = float(initial_cash)
         self.short_leverage = float(short_leverage)
         self.lot_size = int(lot_size)
+        self.commission = _validate_rate(commission, "commission")
+        self.sell_commission = _validate_rate(sell_commission, "sell_commission")
+        self.slippage = _validate_rate(slippage, "slippage")
         self.portfolio: Portfolio
         self.performance: pd.DataFrame | None
         self.trade_log: pd.DataFrame
@@ -350,6 +371,11 @@ class Broker:
         self.performance = None
         self.trade_log = pd.DataFrame(columns=self._TRADE_COLUMNS)
         self.portfolio_log = pd.DataFrame(columns=["date", "position"])
+
+    def _resolve_rate(
+        self, value: float | None, fallback: float, name: str
+    ) -> float:
+        return _validate_rate(fallback if value is None else value, name)
 
     # -- pricing ---------------------------------------------------------
     def _exact_prices(self, symbols: list[str], at: str) -> dict[str, float]:
@@ -379,7 +405,12 @@ class Broker:
         symbols: str | list[str],
         at: Literal["open", "close"] = "open",
         weights: Mapping[str, float] | None = None,
+        *,
+        commission: float | None = None,
+        slippage: float | None = None,
     ) -> dict[str, dict]:
+        commission = self._resolve_rate(commission, self.commission, "commission")
+        slippage = self._resolve_rate(slippage, self.slippage, "slippage")
         names = [symbols] if isinstance(symbols, str) else list(symbols)
         prices = self._exact_prices(names, at)
         if not prices:
@@ -391,7 +422,9 @@ class Broker:
             if set(effective_weights) != set(traded):
                 missing = sorted(set(traded) - set(effective_weights))
                 raise ValueError(f"weights missing for symbols {missing}")
-        logs = self.portfolio.buy(traded, prices, effective_weights)
+        logs = self.portfolio.buy(
+            traded, prices, effective_weights, commission=commission, slippage=slippage
+        )
         if logs:
             self._record_trades(at, logs, default_side="buy")
             self._record_portfolio()
@@ -402,7 +435,12 @@ class Broker:
         symbols: str | list[str],
         at: Literal["open", "close"] = "open",
         quantities: Mapping[str, int] | None = None,
+        *,
+        commission: float | None = None,
+        slippage: float | None = None,
     ) -> dict[str, dict]:
+        commission = self._resolve_rate(commission, self.sell_commission, "commission")
+        slippage = self._resolve_rate(slippage, self.slippage, "slippage")
         names = [symbols] if isinstance(symbols, str) else list(symbols)
         exact = self._exact_prices(names, at)
         if not exact:
@@ -411,20 +449,39 @@ class Broker:
         prices = self._valuation_prices(holdings, at)
         prices.update(exact)
         traded = [name for name in names if name in exact]
-        logs = self.portfolio.sell(traded, prices, quantities)
+        logs = self.portfolio.sell(
+            traded, prices, quantities, commission=commission, slippage=slippage
+        )
         if logs:
             self._record_trades(at, logs, default_side="sell")
             self._record_portfolio()
         return logs
 
-    def close(self, at: Literal["open", "close"] = "open") -> dict[str, dict]:
+    def close(
+        self,
+        at: Literal["open", "close"] = "open",
+        *,
+        commission: float | None = None,
+        sell_commission: float | None = None,
+        slippage: float | None = None,
+    ) -> dict[str, dict]:
+        commission = self._resolve_rate(commission, self.commission, "commission")
+        sell_commission = self._resolve_rate(
+            sell_commission, self.sell_commission, "sell_commission"
+        )
+        slippage = self._resolve_rate(slippage, self.slippage, "slippage")
         symbol_list = list(self.portfolio.holdings)
         if not symbol_list:
             return {}
         prices = self._exact_prices(symbol_list, at)
         if not prices:
             return {}
-        logs = self.portfolio.close(prices)
+        logs = self.portfolio.close(
+            prices,
+            commission=commission,
+            slippage=slippage,
+            sell_commission=sell_commission,
+        )
         if logs:
             self._record_trades(at, logs, default_side="close")
             self._record_portfolio()
@@ -435,10 +492,16 @@ class Broker:
         targets: Mapping[str, float],
         at: Literal["open", "close"] = "open",
         *,
-        commission: float = 0.0003,
-        slippage: float = 0.003,
+        commission: float | None = None,
+        sell_commission: float | None = None,
+        slippage: float | None = None,
         band: float = 0.0,
     ) -> dict[str, dict]:
+        commission = self._resolve_rate(commission, self.commission, "commission")
+        sell_commission = self._resolve_rate(
+            sell_commission, self.sell_commission, "sell_commission"
+        )
+        slippage = self._resolve_rate(slippage, self.slippage, "slippage")
         targets = dict(targets)
         if not targets:
             return {}
@@ -452,6 +515,7 @@ class Broker:
             targets,
             prices,
             commission=commission,
+            sell_commission=sell_commission,
             slippage=slippage,
             band=band,
         )
