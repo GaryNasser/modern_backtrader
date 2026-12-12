@@ -77,6 +77,99 @@ class TestBroker:
         with pytest.raises(ValueError):
             broker.buy(["AAA", "BBB"], weights={"AAA": 0.5})
 
+    def test_costs_apply_to_buy_and_sell(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds, commission=0.01, sell_commission=0.02, slippage=0.001)
+        price = daily_feeds.price("AAA", "open")
+
+        fill = broker.buy(["AAA"], weights={"AAA": 1.0})["AAA"]
+        quantity = fill["quantity"]
+        assert fill["price"] == pytest.approx(price * 1.001)
+        assert quantity == int(100_000 / (price * 1.001 * 1.01) / 100) * 100
+        assert broker.portfolio.cash == pytest.approx(
+            100_000 - quantity * price * 1.001 * 1.01
+        )
+
+        sell = broker.sell(["AAA"])["AAA"]
+        assert sell["price"] == pytest.approx(price * 0.999)
+        assert broker.portfolio.cash == pytest.approx(
+            100_000 - quantity * price * 1.001 * 1.01 + quantity * price * 0.999 * 0.98
+        )
+
+    def test_cost_overrides_apply_to_buy_and_sell(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds, commission=0.01, sell_commission=0.02, slippage=0.01)
+        price = daily_feeds.price("AAA", "open")
+
+        fill = broker.buy(
+            ["AAA"], weights={"AAA": 1.0}, commission=0, slippage=0
+        )["AAA"]
+        assert fill["price"] == pytest.approx(price)
+        assert broker.portfolio.cash == pytest.approx(100_000 - fill["quantity"] * price)
+
+        sell = broker.sell(["AAA"], commission=0, slippage=0)["AAA"]
+        assert sell["price"] == pytest.approx(price)
+        assert broker.portfolio.cash == pytest.approx(100_000)
+
+    def test_close_uses_side_specific_commissions(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        price = daily_feeds.price("AAA", "open")
+
+        long_broker = Broker(daily_feeds)
+        fill = long_broker.buy(
+            ["AAA"], weights={"AAA": 1.0}, commission=0, slippage=0
+        )["AAA"]
+        long_broker.close(commission=0.01, sell_commission=0.02, slippage=0)
+        assert long_broker.portfolio.cash == pytest.approx(
+            100_000 - fill["quantity"] * price + fill["quantity"] * price * 0.98
+        )
+
+        short_broker = Broker(daily_feeds)
+        short_broker.sell(["AAA"], quantities={"AAA": 100}, commission=0, slippage=0)
+        short_broker.close(commission=0.01, sell_commission=0.02, slippage=0)
+        assert short_broker.portfolio.cash == pytest.approx(100_000 - 100 * price * 0.01)
+
+    def test_rebalance_uses_side_specific_commissions(self, daily_feeds, daily_dates):
+        advance_to(daily_feeds, daily_dates[10])
+        price = daily_feeds.price("AAA", "open")
+
+        broker = Broker(daily_feeds)
+        fill = broker.buy(["AAA"], weights={"AAA": 1.0}, commission=0, slippage=0)["AAA"]
+        broker.rebalance({"AAA": 0.0}, commission=0.01, sell_commission=0.02, slippage=0)
+        assert broker.portfolio.holdings == {}
+        assert broker.portfolio.cash == pytest.approx(
+            100_000 - fill["quantity"] * price + fill["quantity"] * price * 0.98
+        )
+
+        buyer = Broker(daily_feeds)
+        buyer.rebalance({"AAA": 1.0}, commission=0.01, sell_commission=0.02, slippage=0)
+        expected_quantity = int(100_000 / (price * 1.01) / 100) * 100
+        assert buyer.portfolio.holdings["AAA"]["quantity"] == expected_quantity
+        assert buyer.portfolio.cash == pytest.approx(
+            100_000 - expected_quantity * price * 1.01
+        )
+
+    def test_rejects_invalid_costs(self, daily_feeds, daily_dates):
+        with pytest.raises(ValueError):
+            Broker(daily_feeds, commission=-0.1)
+        with pytest.raises(ValueError):
+            Broker(daily_feeds, sell_commission=1.0)
+        with pytest.raises(ValueError):
+            Broker(daily_feeds, slippage=float("nan"))
+
+        advance_to(daily_feeds, daily_dates[10])
+        broker = Broker(daily_feeds)
+        with pytest.raises(ValueError):
+            broker.buy(["AAA"], weights={"AAA": 1.0}, commission=1.0)
+        assert broker.portfolio.holdings == {}
+
+    def test_reset_keeps_costs(self, daily_feeds):
+        broker = Broker(daily_feeds, commission=0.001, sell_commission=0.002, slippage=0.004)
+        broker.reset()
+        assert broker.commission == pytest.approx(0.001)
+        assert broker.sell_commission == pytest.approx(0.002)
+        assert broker.slippage == pytest.approx(0.004)
+
     def test_suspension_is_skipped(self, daily_frames, daily_dates):
         frames = {key: value.copy() for key, value in daily_frames.items()}
         frames["BBB"] = frames["BBB"].drop(daily_dates[12])

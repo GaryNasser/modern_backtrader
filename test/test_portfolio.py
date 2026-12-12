@@ -145,3 +145,26 @@ class TestPortfolio:
 
         p.rebalance({'AAPL': 0.0, 'MSFT': 0.0}, prices)
         assert p.holdings == {}
+
+    def test_close_uses_sell_commission(self):
+        p = Portfolio(initial_cash=100000)
+        prices = {'AAPL': 10.0}
+        p.buy(['AAPL'], prices, commission=0, slippage=0)
+        qty = p.holdings['AAPL']['quantity']
+
+        p.close(prices, commission=0, slippage=0, sell_commission=0.01)
+
+        assert p.cash == pytest.approx(100000 - qty * 10 + qty * 10 * 0.99)
+
+    def test_rebalance_uses_sell_commission(self):
+        p = Portfolio(initial_cash=100000)
+        prices = {'AAPL': 10.0}
+        p.buy(['AAPL'], prices, commission=0, slippage=0)
+        qty = p.holdings['AAPL']['quantity']
+
+        p.rebalance(
+            {'AAPL': 0.0}, prices, commission=0, sell_commission=0.01, slippage=0
+        )
+
+        assert p.holdings == {}
+        assert p.cash == pytest.approx(100000 - qty * 10 + qty * 10 * 0.99)

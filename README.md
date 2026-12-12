@@ -186,6 +186,22 @@ Notes:
 
 Orders fill on the **current** base bar at the requested `open`/`close`. Because `bars` excludes the current bar by default, this is the familiar next-bar-open convention: decisions use data through the previous bar and fill at the current bar's open (or close).
 
+## Trading Costs
+
+`Broker` takes `commission` for buys and short covers, `sell_commission` for sells and long closes, and `slippage`. Rates are fractions in `[0, 1)`.
+
+```python
+broker = Broker(
+    feeds,
+    commission=0.0003,
+    sell_commission=0.0008,
+    slippage=0.003,
+)
+broker.buy("510300.SH", commission=0.0002)  # this order only
+```
+
+Buys fill at `price * (1 + slippage)` and sells at `price * (1 - slippage)`. Commission is charged on turnover and moved through cash. The same rates drive `rebalance` (buy and sell legs) and `close` (long close vs short cover). Passing `None` uses the broker setting; `0` is a valid override.
+
 ## API Overview
 
 ```python
@@ -223,11 +239,13 @@ feed.bars(n=None, include_current=False)
 feed.history(field=None, start=None, end=None)
 feed.price(at="close", date=None, missing="raise")
 
-Broker(feeds, *, initial_cash=100_000, short_leverage=1.0, lot_size=100)
-broker.buy(symbols, at="open", weights=None)
-broker.sell(symbols, at="open", quantities=None)
-broker.close(at="open")
-broker.rebalance(targets, at="open", *, commission=0.0003, slippage=0.003, band=0.0)
+Broker(feeds, *, initial_cash=100_000, short_leverage=1.0, lot_size=100,
+       commission=0.0003, sell_commission=0.0008, slippage=0.003)
+broker.buy(symbols, at="open", weights=None, *, commission=None, slippage=None)
+broker.sell(symbols, at="open", quantities=None, *, commission=None, slippage=None)
+broker.close(at="open", *, commission=None, sell_commission=None, slippage=None)
+broker.rebalance(targets, at="open", *, commission=None, sell_commission=None,
+                 slippage=None, band=0.0)
 broker.analyse_performance()
 broker.reset()
 
