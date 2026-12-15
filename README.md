@@ -11,13 +11,29 @@ Version 1.0 adds a single-clock multi-symbol / multi-timeframe API and historica
 
 Requires Python 3.10+.
 
+Install directly from GitHub:
+
+```bash
+pip install git+https://github.com/GaryNasser/modern_backtrader.git
+```
+
+Or pin the v1.0.0 release:
+
+```bash
+pip install "git+https://github.com/GaryNasser/modern_backtrader.git@v1.0.0"
+```
+
+Prebuilt wheels and source distributions are also attached to each [release](https://github.com/GaryNasser/modern_backtrader/releases).
+
+For development, clone the repository and install in editable mode:
+
 ```bash
 git clone https://github.com/GaryNasser/modern_backtrader.git
 cd modern_backtrader
 pip install -e .
 ```
 
-Optional extras:
+Optional extras (from a clone):
 
 ```bash
 pip install -e ".[tushare]"   # TushareSource
